@@ -49,6 +49,14 @@ async function getWorker(onProgress) {
   }
 }
 
+export async function warmUp() {
+  try {
+    await getWorker();
+  } catch {
+    // 真正識別時再回報載入失敗。
+  }
+}
+
 function prepareCanvas(canvas, image, start, end, scale) {
   const x = Math.floor(image.naturalWidth * start);
   const width = Math.floor(image.naturalWidth * end) - x;
@@ -87,7 +95,8 @@ async function recognizeFile(file, passes, onProgress) {
     }
 
     try {
-      const scale = Math.min(2, Math.sqrt(16e6 / (image.naturalWidth * image.naturalHeight)));
+      const widthScale = Math.max(1, Math.min(2, 1000 / image.naturalWidth));
+      const scale = Math.min(widthScale, Math.sqrt(16e6 / (image.naturalWidth * image.naturalHeight)));
       const result = {};
       for (const [index, [column, start, end, whitelist]] of passes.entries()) {
         onProgress?.(`識別中 ${index + 1}/${passes.length}…`);
@@ -110,9 +119,14 @@ async function recognizeFile(file, passes, onProgress) {
   }
 }
 
-export async function recognizeColumns(file, passes, { onProgress } = {}) {
+export async function recognizeColumns(file, passes, { onProgress, onDone } = {}) {
   // 每張圖共用同一個 worker，完成後才能設定下一張的白名單。
-  const result = queue.then(() => recognizeFile(file, passes, onProgress));
+  const result = queue.then(async () => {
+    const startedAt = performance.now();
+    const columns = await recognizeFile(file, passes, onProgress);
+    onDone?.(performance.now() - startedAt);
+    return columns;
+  });
   queue = result.catch(() => {});
   return result;
 }

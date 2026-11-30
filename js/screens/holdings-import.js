@@ -1,7 +1,7 @@
 import { addDays, symbolInfo } from "../calc.js";
 import { todayStr } from "../format.js";
 import { HOLDINGS_PASSES, parseHoldingsLines } from "../holdings-parse.js";
-import { recognizeColumns } from "../ocr.js";
+import { recognizeColumns, warmUp } from "../ocr.js";
 import { field, h } from "../ui.js";
 
 function marketLabel(candidate) {
@@ -10,8 +10,98 @@ function marketLabel(candidate) {
 }
 
 const failedLookup = { best: null, candidates: [], notes: ["查詢失敗"] };
+const storageKey = "fupan:holdings-import";
+const recordLifetime = 24 * 60 * 60 * 1000;
+let job = null;
+// 儲存失敗時保留記憶體中的結果。null 表示目前列表已清除。
+let recordFallback;
+
+function readRecord() {
+  try {
+    const record = recordFallback === undefined
+      ? JSON.parse(localStorage.getItem(storageKey))
+      : recordFallback;
+    if (!Array.isArray(record?.rows) || !Number.isFinite(record.timestamp)) return null;
+    if (Date.now() - record.timestamp >= recordLifetime) {
+      removeRecord();
+      return null;
+    }
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+function writeRecord({ rows, completed, total }) {
+  const record = { rows, completed, total, timestamp: Date.now() };
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(record));
+    recordFallback = undefined;
+  } catch {
+    recordFallback = record;
+  }
+}
+
+function removeRecord() {
+  try {
+    localStorage.removeItem(storageKey);
+    recordFallback = undefined;
+  } catch {
+    recordFallback = null;
+  }
+}
+
+function rowKey({ name, quantity }) {
+  return `${name}|${quantity}`;
+}
+
+function startJob(files, rows) {
+  const current = {
+    rows, completed: 0, total: files.length, added: 0, duplicates: 0,
+    progress: "", startedAt: performance.now(), elapsed: 0, error: null,
+    onProgress: null, done: null,
+  };
+  job = current;
+  current.done = recognizeFiles(current, files);
+  return current;
+}
+
+async function recognizeFiles(current, files) {
+  try {
+    const seen = new Set(current.rows.filter(({ name }) => name).map(rowKey));
+    for (const [index, file] of files.entries()) {
+      function report(progress) {
+        current.progress = `第 ${index + 1}/${current.total} 張 · ${progress}`;
+        current.onProgress?.(current.progress);
+      }
+
+      report("準備識別…");
+      const lines = await recognizeColumns(file, HOLDINGS_PASSES, { onProgress: report });
+      current.elapsed = performance.now() - current.startedAt;
+      for (const row of parseHoldingsLines(lines)) {
+        const key = rowKey(row);
+        if (row.name && seen.has(key)) {
+          current.duplicates += 1;
+        } else {
+          if (row.name) seen.add(key);
+          current.rows.push(row);
+          current.added += 1;
+        }
+      }
+      current.completed += 1;
+      writeRecord(current);
+    }
+  } catch (error) {
+    current.error = error;
+    writeRecord(current);
+  } finally {
+    job = null;
+    current.onProgress = null;
+  }
+}
 
 export async function render(root, { db, navigate, toast }) {
+  void warmUp();
   let existing = new Set();
   let entries = [];
   let created = 0;
@@ -25,8 +115,11 @@ export async function render(root, { db, navigate, toast }) {
   const submit = h("button", {
     class: "btn pri", type: "button", hidden: true, disabled: true, onclick: save,
   }, "建立 0 張草稿");
+  const clear = h("button", {
+    class: "btn", type: "button", hidden: true, onclick: clearRows,
+  }, "清除，重新開始");
   const controls = h("fieldset", { class: "form-stack plan-form-fields holdings-import" },
-    field("選擇截圖", picker), summary, status, list, explanation, errorText, submit,
+    field("選擇截圖", picker), summary, status, list, explanation, errorText, submit, clear,
   );
   root.append(h("p", { class: "lbl" },
     "支援券商『持仓明细』頁；截圖只在手機上辨識，不會上傳。可一次選多張，重疊的會合併。"), controls);
@@ -41,6 +134,7 @@ export async function render(root, { db, navigate, toast }) {
     submit.textContent = `建立 ${count} 張草稿`;
     submit.disabled = count === 0 || searching;
     picker.disabled = searching;
+    clear.disabled = searching;
   }
 
   async function refreshExisting() {
@@ -190,57 +284,69 @@ export async function render(root, { db, navigate, toast }) {
 
   async function readFiles() {
     const files = Array.from(picker.files ?? []);
-    if (!files.length || controls.disabled) return;
-    controls.disabled = true;
-    entries = [];
-    created = 0;
+    if (!files.length || controls.disabled || job) return;
     summary.textContent = errorText.textContent = "";
-    explanation.hidden = submit.hidden = true;
-    list.replaceChildren();
-    const seen = new Set();
-    const rows = [];
-    let duplicates = 0;
+    picker.value = "";
+    await followJob(startJob(files, entries.map(({ row }) => row)));
+  }
+
+  async function followJob(current) {
+    controls.disabled = true;
+    status.textContent = current.progress;
+    current.onProgress = (progress) => {
+      if (root.isConnected) status.textContent = progress;
+    };
+    await current.done;
+    if (!root.isConnected) return;
+    const seconds = Math.round(current.elapsed / 1000);
+    summary.textContent = `已識別 ${current.completed} 張截圖，共 ${current.added} 檔（重疊 ${current.duplicates} 檔已合併）· 用時 ${seconds} 秒 · 列表共 ${current.rows.length} 檔`;
+    if (current.error) errorText.textContent = current.error.message;
+    await showRows(current.rows);
+  }
+
+  async function showRows(rows) {
+    controls.disabled = true;
     try {
-      for (const [index, file] of files.entries()) {
-        if (!root.isConnected) return;
-        const lines = await recognizeColumns(file, HOLDINGS_PASSES, {
-          onProgress: (progress) => { status.textContent = `第 ${index + 1}/${files.length} 張 · ${progress}`; },
-        });
-        for (const row of parseHoldingsLines(lines)) {
-          const key = `${row.name}|${row.quantity}`;
-          if (row.name && seen.has(key)) {
-            duplicates += 1;
-          } else {
-            if (row.name) seen.add(key);
-            rows.push(row);
-          }
-        }
-      }
-      if (!root.isConnected) return;
-      summary.textContent = `已識別 ${files.length} 張截圖，共 ${rows.length} 檔（重疊 ${duplicates} 檔已合併）`;
-      if (!rows.length) return;
+      const added = rows.slice(entries.length).map(appendRow);
+      if (!added.length) return;
+      explanation.hidden = submit.hidden = clear.hidden = false;
+      status.textContent = "查詢代碼中…";
       await refreshExisting();
       if (!root.isConnected) return;
-      const searchable = rows.map(appendRow).filter((entry) => entry.name.value.trim());
-      explanation.hidden = submit.hidden = false;
-      status.textContent = "查詢代碼中…";
+      for (const entry of entries) entry.refresh();
+      const searchable = added.filter((entry) => entry.name.value.trim());
       for (let index = 0; index < searchable.length && root.isConnected; index += 30) {
         const batch = searchable.slice(index, index + 30);
+        let results;
         try {
-          const results = await db.lookupSymbols(batch.map(lookupItem));
-          batch.forEach((entry, offset) => entry.applyResult(results[offset] ?? failedLookup));
+          results = await db.lookupSymbols(batch.map(lookupItem));
         } catch {
-          batch.forEach((entry) => entry.applyResult(failedLookup));
+          results = [];
         }
+        if (!root.isConnected) return;
+        batch.forEach((entry, offset) => entry.applyResult(results?.[offset] ?? failedLookup));
       }
-      updateCount();
     } catch (error) {
-      errorText.textContent = error.message;
+      if (root.isConnected && !errorText.textContent) errorText.textContent = error.message;
     } finally {
-      status.textContent = "";
-      controls.disabled = false;
-      picker.value = "";
+      if (root.isConnected) {
+        status.textContent = "";
+        controls.disabled = false;
+        updateCount();
+      }
     }
+  }
+
+  function clearRows() {
+    if (controls.disabled || job) return;
+    entries = [];
+    created = 0;
+    list.replaceChildren();
+    summary.textContent = status.textContent = errorText.textContent = "";
+    explanation.hidden = submit.hidden = clear.hidden = true;
+    picker.value = "";
+    removeRecord();
+    updateCount();
   }
 
   async function save() {
@@ -275,6 +381,7 @@ export async function render(root, { db, navigate, toast }) {
       if (created && root.isConnected) {
         toast(`已建立 ${created} 張草稿`);
         if (draftRequestError) toast(draftRequestError, "error");
+        else if (selected.length) removeRecord();
         navigate("#holdings");
       }
     } catch (error) {
@@ -284,6 +391,19 @@ export async function render(root, { db, navigate, toast }) {
       controls.disabled = false;
       for (const entry of entries) entry.refresh();
       updateCount();
+    }
+  }
+
+  if (job) {
+    await followJob(job);
+  } else {
+    const record = readRecord();
+    if (record) {
+      summary.textContent = `已恢復上次識別的 ${record.rows.length} 檔`;
+      if (record.completed < record.total) {
+        summary.textContent += `。上次 ${record.total} 張只完成 ${record.completed} 張，其餘請重新選擇截圖`;
+      }
+      await showRows(record.rows);
     }
   }
 }

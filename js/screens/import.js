@@ -1,6 +1,6 @@
 import { latestFx } from "../calc.js";
 import { todayStr } from "../format.js";
-import { recognizeReview } from "../ocr.js";
+import { recognizeReview, warmUp } from "../ocr.js";
 import { isReviewDate, parseReviewLines, reviewFlags, tradeKey } from "../ocr-parse.js";
 import { confirmDialog, decimalInput, field, h, missingPlan } from "../ui.js";
 
@@ -62,6 +62,7 @@ function checkHoldings(existing, selected) {
 }
 
 export async function render(root, ctx) {
+  void warmUp();
   const { db, params, navigate, toast } = ctx;
   const plan = await db.getPlan(params[0]);
   if (!root.isConnected) return;
