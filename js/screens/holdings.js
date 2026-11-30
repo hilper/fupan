@@ -1,6 +1,7 @@
 import { buildPositions, effectivePlan, snapshot } from "../calc.js";
 import { fmtDate, fmtMoney, fmtPct, todayStr } from "../format.js";
 import { allowedPlanAmendments, detailsValue, h, missingSupplementFieldsFor, pnlColor } from "../ui.js";
+import { holdingsImportAction } from "./holdings-import.js";
 
 const evidenceLabels = { strengthen: "強化", weaken: "削弱", none: "不變" };
 
@@ -97,8 +98,9 @@ export async function render(root, { db }) {
   const today = todayStr();
   root.append(h("div", { class: "holdings-actions" }, newPlanLink(),
     h("a", { class: "btn", href: "#holdings-import" }, "從持倉截圖建卡")));
-  const [{ settings, plans, portfolio, pendingCounts }, evidence, drafts] = await Promise.all([
+  const [{ settings, plans, portfolio, pendingCounts }, evidence, drafts, holdingsImport] = await Promise.all([
     loadPortfolio(db, today), db.listEvidenceDirections(), db.listDrafts(),
+    db.openHoldingsImport().catch(() => null),
   ]);
   const held = portfolio.positions.filter(({ plan }) => plan.status === "active");
   const heldIds = new Set(held.map(({ plan }) => plan.id));
@@ -106,6 +108,12 @@ export async function render(root, { db }) {
   const reviews = closed.length ? await db.listExitReviews() : [];
   const reviewStatuses = new Map(reviews.map(({ plan_id, status }) => [plan_id, status]));
   if (!root.isConnected) return;
+  const importAction = holdingsImportAction(holdingsImport);
+  if (importAction) {
+    root.append(importAction);
+  } else if (["queued", "running"].includes(holdingsImport?.status)) {
+    root.append(h("p", { class: "lbl" }, "持倉截圖識別中…"));
+  }
   if (drafts.length) {
     root.append(h("a", { class: "card action-card", href: `#plan-new/${drafts[0].id}` },
       h("strong", null, `${drafts.length} 張草稿待確認`),

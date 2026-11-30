@@ -2,6 +2,7 @@ import { fmtDate, fmtMoney } from "../format.js";
 import { h, localTimestamp, pnlColor, reviewDeadline, shortDate } from "../ui.js";
 import { actionableAlerts, alertCard, staleNotice } from "./alert.js";
 import { confidenceLabels, directionChip, infoTypes } from "./evidence.js";
+import { holdingsImportAction } from "./holdings-import.js";
 
 const weekday = new Intl.DateTimeFormat("zh-TW", { weekday: "short" });
 
@@ -28,13 +29,13 @@ function performanceCard(nav) {
   );
 }
 
-function actionSection(title, cards) {
-  if (!cards.length) return null;
+function actionSection(title, cards, note = null) {
+  if (!cards.length) return note;
   return h("section", { class: "today-section" },
     h("div", { class: "record-head" },
       h("h2", null, title), h("span", { class: "lbl" }, cards.length),
     ),
-    cards,
+    cards, note,
   );
 }
 
@@ -93,11 +94,11 @@ export async function render(root, ctx) {
   const now = new Date();
   const today = fmtDate(now);
   ctx.setSubtitle(`${now.getMonth() + 1}月${now.getDate()}日 ${weekday.format(now)}`);
-  const [alerts, pendingEvidence, reviews, nav, jobRuns, counterUpdates, drafts] = await Promise.all([
+  const [alerts, pendingEvidence, reviews, nav, jobRuns, counterUpdates, drafts, holdingsImport] = await Promise.all([
     ctx.db.listOpenAlerts(), ctx.db.listPendingAiEvidence(), ctx.db.listDraftExitReviews(),
     ctx.db.latestNav(), ctx.db.latestJobRuns(),
     ctx.db.unseenCounterUpdates().catch(() => []),
-    ctx.db.listDrafts(),
+    ctx.db.listDrafts(), ctx.db.openHoldingsImport().catch(() => null),
   ]);
   if (!root.isConnected) return;
 
@@ -110,12 +111,16 @@ export async function render(root, ctx) {
   const draftCards = drafts.length ? [h("a", {
     class: "card action-card", href: `#plan-new/${drafts[0].id}`,
   }, h("strong", null, `${drafts.length} 張計劃卡草稿`))] : [];
+  const importAction = holdingsImportAction(holdingsImport);
+  if (importAction) draftCards.unshift(importAction);
+  const importNote = ["queued", "running"].includes(holdingsImport?.status)
+    ? h("p", { class: "lbl" }, "持倉截圖識別中…") : null;
   const count = actionable.length + evidence.length + reviews.length + updatesByPlan.size + draftCards.length;
   root.replaceChildren(...[
     h("p", { class: "lbl today-count" }, `今日待處理 ${count} 件`),
     ...alerts.filter((alert) => alert.kind === "stale").map((alert) => staleNotice(alert, ctx)),
     performanceCard(nav),
-    actionSection("草稿待確認", draftCards),
+    actionSection("草稿待確認", draftCards, importNote),
     actionSection("條件已觸發 · 今天要做決定", actionable.map(alertCard)),
     actionSection("AI 反方觀點有更新", Array.from(updatesByPlan.values(), counterUpdateCard)),
     actionSection("AI 信息評估 · 等你確認", evidence.map(aiCard)),

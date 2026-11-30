@@ -17,6 +17,7 @@ const settingsDefaults = {
 const settingsColumns = Object.keys(settingsDefaults).join(",");
 const alertColumns = "*,plans(name,symbol,market,stop_price)";
 const planCheckColumns = "status,error,result,done_at";
+const holdingsImportColumns = "id,status,rows,error,created_at,done_at,closed_at";
 const counterViewColumns = "id,user_id,plan_id,view_date,counter_view,changed,change_note,invalidation_status," +
   "invalidation_note,sources,seen_at,created_at,facts,number_check";
 const exitReviewEditableColumns = [
@@ -64,6 +65,40 @@ async function updateRule(client, id, statuses, values) {
       throw new Error("這條規則的狀態已改變，請重新整理", { cause: error });
     }
     throw error;
+  }
+}
+
+async function compressHoldingsImage(file) {
+  let image;
+  let objectUrl;
+  try {
+    try {
+      image = await createImageBitmap(file);
+    } catch {
+      image = new Image();
+      objectUrl = URL.createObjectURL(file);
+      await new Promise((resolve, reject) => {
+        image.onload = resolve;
+        image.onerror = () => reject(new Error("無法讀取截圖"));
+        image.src = objectUrl;
+      });
+    }
+    const width = image.naturalWidth ?? image.width;
+    const height = image.naturalHeight ?? image.height;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.min(width, 1280);
+    canvas.height = Math.max(1, Math.round(height * canvas.width / width));
+    canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+    const jpeg = await new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error("無法壓縮截圖"));
+      }, "image/jpeg", 0.85);
+    });
+    return jpeg.size <= file.size ? jpeg : file;
+  } finally {
+    image?.close?.();
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
   }
 }
 
@@ -124,6 +159,64 @@ export function createDb(client) {
     async lookupSymbols(items) {
       const data = await readResult("查詢代碼失敗", () => client.functions.invoke("symbol-lookup", { body: { items } }));
       return data.results;
+    },
+
+    async uploadHoldingsImages(files, onProgress) {
+      if (files.length < 1 || files.length > 10) throw new Error("請選擇 1 至 10 張截圖");
+      const { user } = await readResult("無法取得登入使用者", () => client.auth.getUser());
+      if (!user) throw new Error("請先登入");
+
+      const bucket = client.storage.from("fupan-uploads");
+      const prefix = `${user.id}/${crypto.randomUUID()}`;
+      const paths = [];
+      try {
+        for (const [index, file] of files.entries()) {
+          onProgress?.(index + 1, files.length);
+          const blob = await compressHoldingsImage(file);
+          const path = `${prefix}/${index + 1}.jpg`;
+          await readResult("上傳持倉截圖失敗", () => bucket.upload(path, blob, { contentType: blob.type }));
+          paths.push(path);
+        }
+        return paths;
+      } catch (error) {
+        if (paths.length) {
+          await readResult("清除已上傳截圖失敗", () => bucket.remove(paths)).catch(console.error);
+        }
+        throw error;
+      }
+    },
+
+    async createHoldingsImport(paths) {
+      const request = await readResult("建立識別請求失敗", async () => {
+        const result = await client.from("holdings_imports")
+          .insert({ images: paths }).select(holdingsImportColumns).single();
+        // 資料庫明確拒絕寫入時清除圖片。連線中斷時，請求可能已建立。
+        if (result.error && /^(?:22[0-9A-Z]{3}|23[0-9A-Z]{3}|42[0-9A-Z]{3}|PGRST205)$/.test(result.error.code ?? "")) {
+          await readResult("清除已上傳截圖失敗", () => client.storage.from("fupan-uploads").remove(paths))
+            .catch(console.error);
+        }
+        return result;
+      });
+      void client.functions.invoke("holdings-ocr", { body: { import_id: request.id } }).catch(() => {});
+      return request;
+    },
+
+    openHoldingsImport() {
+      return readResult("讀取持倉識別請求失敗", () => client.from("holdings_imports")
+        .select(holdingsImportColumns).in("status", ["queued", "running", "done", "error"])
+        .order("created_at", { ascending: false, nullsFirst: false })
+        .order("id", { ascending: false }).limit(1).maybeSingle());
+    },
+
+    getHoldingsImport(id) {
+      return readResult("讀取持倉識別請求失敗", () => client.from("holdings_imports")
+        .select(holdingsImportColumns).eq("id", id).maybeSingle());
+    },
+
+    closeHoldingsImport(id, status) {
+      return readResult("關閉持倉識別請求失敗", () => client.from("holdings_imports")
+        .update({ status, closed_at: new Date().toISOString() }).eq("id", id)
+        .in("status", ["done", "error"]).select(holdingsImportColumns).single());
     },
 
     getPlan(id) {
